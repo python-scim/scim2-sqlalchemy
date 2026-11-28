@@ -4,6 +4,7 @@ from scim2_models import EnterpriseUser
 from scim2_models import Group
 from scim2_models import User
 from sqlalchemy import Column
+from sqlalchemy import Computed
 from sqlalchemy import ForeignKey
 from sqlalchemy import Table
 from sqlalchemy.orm import Mapped
@@ -13,6 +14,7 @@ from sqlalchemy.orm import relationship
 from scim2_sqlalchemy import Entry
 from scim2_sqlalchemy import Link
 from scim2_sqlalchemy import ResourceMapping
+from scim2_sqlalchemy import comparison_key
 
 from .models import ENTERPRISE
 from .models import Base
@@ -34,6 +36,9 @@ class PlainUserRecord(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_name: Mapped[str] = mapped_column(unique=True)
+    user_name_key: Mapped[str] = mapped_column(
+        Computed(comparison_key("user_name"), persisted=True), unique=True
+    )
     display_name: Mapped[str | None]
     title: Mapped[str | None]
     nick_name: Mapped[str | None]

@@ -18,6 +18,7 @@ from scim2_models import Uniqueness
 from scim2_models import User
 from scim2_server.utils import load_default_service_provider_config
 from sqlalchemy import Column
+from sqlalchemy import Computed
 from sqlalchemy import ForeignKey
 from sqlalchemy import Table
 from sqlalchemy.orm import Mapped
@@ -28,6 +29,7 @@ from scim2_sqlalchemy import Link
 from scim2_sqlalchemy import Many
 from scim2_sqlalchemy import ResourceMapping
 from scim2_sqlalchemy import SqlAlchemyStorage
+from scim2_sqlalchemy import comparison_key
 
 from .models import Account
 from .models import Base
@@ -68,7 +70,10 @@ class ProjectRecord(Base):
     __tablename__ = "projects"
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
-    code: Mapped[str] = mapped_column(unique=True)
+    code: Mapped[str]
+    code_key: Mapped[str | None] = mapped_column(
+        Computed(comparison_key("code"), persisted=True), unique=True
+    )
     title: Mapped[str | None]
     created_at: Mapped[datetime.datetime]
     updated_at: Mapped[datetime.datetime]

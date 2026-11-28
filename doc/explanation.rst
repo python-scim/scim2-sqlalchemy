@@ -67,7 +67,7 @@ receives, or the default policy without a provider. It reproduces the comparison
 as the database allows:
 
 - SQLite runs Python functions. The storage gives each connection a SQL function that calls the key,
-  so filters, sorts and uniqueness checks compare exactly as in Python, whatever the comparison key.
+  so filters and sorts compare exactly as in Python, whatever the comparison key.
   The function runs once for each row, and no index serves it. The ``co``, ``sw`` and ``ew`` filters
   use ``instr()`` and ``substr()``, since the ``LIKE`` of SQLite ignores the case of ASCII letters,
   even for a ``caseExact`` attribute.
@@ -85,7 +85,7 @@ as the database allows:
   the ``utf8mb4_uca1400_nopad_as_cs`` collation, the only one under which it lowers the recent
   letters. It differs from Python for the same letters as PostgreSQL. MariaDB has no
   ``normalize()``: only the value of a filter is normalized to NFC, so a stored string written in
-  another form, such as NFD, matches neither filters nor uniqueness checks. MariaDB has no index on
+  another form, such as NFD, matches no filter. MariaDB has no index on
   an expression either: an index that serves these filters is an index on a virtual generated
   column, with the same expression. The storage needs MariaDB 10.10, the first version with the
   ``uca1400`` collations, and refuses MySQL. With a comparison key other than the default one, the
@@ -195,39 +195,63 @@ version of the group, but not the version of the user, whose ``groups`` change t
 user does not change the version of its groups either. A client may then get a 304 for a resource
 that changed.
 
-Unique values are checked twice
--------------------------------
+The database checks the unique values
+-------------------------------------
 
-Before a write, the storage searches for another record holding a unique value of the resource,
-such as its ``userName``, and answers 409 when it finds one. The search follows the case rules of
-the attribute, so ``BJensen`` clashes with ``bjensen``, which a plain unique constraint does not
-catch.
+The storage does not search for a unique value before a write. Two concurrent writes could both
+pass the search and both store the same value. The database checks the unique values instead,
+with a unique constraint, when the storage flushes the write. The storage answers 409 when the
+constraint refuses a value. The detail of the 409 tells the attribute, such as
+``Uniqueness conflict with attribute userName``, but never the value. It tells the attribute when
+the constraint covers one column, and that column holds the attribute. A constraint that the
+application adds for its own reasons gives a 409 without attribute.
+
+The constraint must refuse two values that the filters find equal. Otherwise a filter
+``userName eq "bjensen"`` finds two users. A ``caseExact`` attribute needs a unique column. An
+attribute that ignores the case, such as ``userName``, needs a unique column computed with
+:func:`~scim2_sqlalchemy.comparison_key`. This function writes the expression that the filters
+compare, so the column and the filters agree:
+
+- on PostgreSQL and MariaDB, they agree for every letter;
+- on SQLite, the filters call the comparison key of the policy, but the computed column only
+  lowers the ASCII letters. ``Élise`` and ``élise`` are then two values for the constraint, and
+  one value for the filters.
+
+A value in NFD and the same value in NFC are one value for the filters on PostgreSQL and SQLite,
+but two values for a unique column of a ``caseExact`` attribute, which compares the code points.
+The same goes for the computed column on SQLite and MariaDB.
+
+A constraint stricter than the filters gives a 409 on values the filters tell apart. This happens
+on MariaDB, whose default collations ignore the case and the accents: ``José`` clashes with
+``Jose``. A ``caseExact`` column needs a binary collation, such as ``utf8mb4_nopad_bin``, so that
+``Babs`` and ``babs`` remain two values.
 
 A unique value can be below an attribute, such as ``emails.value``. Each value of a multi-valued
-attribute counts on its own, wherever the mapping stores it: in a column, in an
-:class:`~scim2_sqlalchemy.Entry`, in the entries of a :class:`~scim2_sqlalchemy.Many`, or as the
-target of a :class:`~scim2_sqlalchemy.Link`. A resource may hold the same value twice. Per
-:rfc:`7643` erratum 8279, the search covers every resource type whose schema holds the attribute.
+attribute counts on its own, so the constraint goes where the mapping stores the value: on a
+column of the record, on the column of an :class:`~scim2_sqlalchemy.Entry`, or on the column of the
+entries of a :class:`~scim2_sqlalchemy.Many`. For a :class:`~scim2_sqlalchemy.Link`, the
+constraint goes on the foreign key that links to the other record. The storage deletes the old
+entries before it inserts the new ones, so a resource that keeps its value, or swaps two values,
+gets no 409. scim2-server refuses a resource that holds the same unique value twice, with a 400,
+before the storage writes it.
+
+A constraint covers one table. A value is then unique among the resources of one type. Per
+:rfc:`7643` erratum 8279, a value would be unique among all the resource types whose schema holds
+its attribute: the storage does not check it, unless these resource types share a table. The same
+goes for the ``id``, which :rfc:`RFC 7643 §3.1 <7643#section-3.1>` makes unique across all the
+resource types. The primary key only checks it in its table, so the identifiers need to be UUIDs,
+or to come from a sequence that every table shares.
+
+The storage reads the constraints of each mapping when it is created, and warns with a
+:exc:`~scim2_sqlalchemy.UniqueConstraintWarning` about a unique attribute that no constraint
+covers. It reads the constraints that the SQLAlchemy models declare, not those of the database. A
+migration that is not applied yet passes the check, and an index that a migration creates outside
+the models gets the warning. Filter the warning in that case.
+
 The schema cannot make unique a value that clients never read back: the mapping refuses it, as a
-409 would tell that another resource holds the value.
-
-A unique constraint of the database remains the guard against two concurrent writes. When a flush
-fails on a unique constraint, the storage answers 409. This also holds when the constraint is
-stricter than the search: under a collation that ignores the accents, as the default ones of
-MariaDB do, ``José`` clashes with ``Jose``. A flush that fails on a foreign key also gets a 409,
-such as deleting a resource that a record outside SCIM still refers to. Any other
+409 would tell that another resource holds the value. A flush that fails on a foreign key also
+gets a 409, such as deleting a resource that a record outside SCIM still refers to. Any other
 :exc:`~sqlalchemy.exc.IntegrityError` goes through unchanged.
-
-:func:`~scim2_sqlalchemy.generate_mappings` puts a unique constraint on the unique columns of the
-records only. Two concurrent writes can then take the same value of an entry. An application can
-add a unique index to the table of the entries. The storage deletes the old entries before it
-inserts the new ones, so the index accepts a resource that keeps its value. The index also refuses
-a value repeated in one resource, which SCIM allows.
-
-An update only checks the unique values it changes. Another application may have stored values
-that clash under the case rules of SCIM, such as ``alice`` and ``Alice``. Each resource then
-remains writable while it keeps its value. Writing ``ALICE`` keeps the value too, as
-``userName`` is not ``caseExact``.
 
 The application owns the transaction
 ------------------------------------

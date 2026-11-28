@@ -30,11 +30,14 @@ account has a login, a name, a password hash, email addresses and teams:
    :language: python
    :pyobject: Account
 
-The models need four things for SCIM:
+The models need five things for SCIM:
 
 - a primary key unique across the accounts and the teams, here a UUID.
   Per :rfc:`RFC 7643 §3.1 <7643#section-3.1>`, two resources never share an ``id``, even of
   different types;
+- a unique column computed from the login with :func:`~scim2_sqlalchemy.comparison_key`, here
+  ``login_key``. ``userName`` ignores the case, so the database refuses ``BJensen`` when
+  ``bjensen`` exists;
 - a column for the identifier the identity provider gives, here ``external_id``;
 - a creation date and a modification date, here ``created_at`` and ``updated_at``;
 - a :ref:`version counter <sqlalchemy:mapper_version_counter>`, declared as the

@@ -6,6 +6,7 @@ import pytest
 from scim2_models import InvalidValueException
 from scim2_models import SearchRequest
 from scim2_models import User
+from sqlalchemy import Computed
 from sqlalchemy import Enum
 from sqlalchemy import ForeignKey
 from sqlalchemy import create_engine
@@ -16,6 +17,7 @@ from sqlalchemy.orm import relationship
 
 from scim2_sqlalchemy import Many
 from scim2_sqlalchemy import ResourceMapping
+from scim2_sqlalchemy import comparison_key
 
 from .models import TYPES
 
@@ -36,7 +38,10 @@ class ColoredUser(Base):
     __tablename__ = "colored_users"
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
-    user_name: Mapped[str] = mapped_column(unique=True)
+    user_name: Mapped[str]
+    user_name_key: Mapped[str | None] = mapped_column(
+        Computed(comparison_key("user_name"), persisted=True), unique=True
+    )
     title: Mapped[Color | None] = mapped_column(Enum(Color, name="title_color"))
     external_id: Mapped[Color | None] = mapped_column(
         Enum(

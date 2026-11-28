@@ -4,6 +4,7 @@ import pytest
 from pydantic import Field
 from scim2_client.engines.wsgi import WSGISCIMClient
 from scim2_models import URN
+from scim2_models import CaseExact
 from scim2_models import ComplexAttribute
 from scim2_models import EnterpriseUser
 from scim2_models import Extension
@@ -15,6 +16,7 @@ from scim2_models import ResourceType
 from scim2_models import Returned
 from scim2_models import ScimProvider
 from scim2_models import Uniqueness
+from scim2_models import UniquenessException
 from scim2_models import User
 from scim2_server.applications.wsgi import WSGIApplication
 from scim2_server.utils import load_default_provider
@@ -243,7 +245,8 @@ def test_the_columns_follow_the_attributes():
     generate_mappings(load_default_provider(), metadata, store=without_secrets)
     users = metadata.tables["users"].c
 
-    assert not users.user_name.nullable and users.user_name.unique
+    assert not users.user_name.nullable and not users.user_name.unique
+    assert users.user_name_key.unique and users.user_name_key.computed is not None
     assert users.name_given_name.nullable
     assert isinstance(users.active.type, Boolean)
     assert isinstance(users.meta_created.type, DateTime)
@@ -612,3 +615,57 @@ def test_a_unique_value_hidden_from_clients_is_refused():
     """A 409 on the code would tell that another vault holds it."""
     with pytest.raises(ValueError, match="hidden from clients"):
         generate_mappings(ScimProvider(models=[Vault]), MetaData())
+
+
+class BadgeHolder(ComplexAttribute):
+    value: Annotated[str | None, Uniqueness.server] = None
+
+
+class Badge(Resource):
+    """A resource type with unique values in its child tables."""
+
+    __schema__ = URN("urn:example:params:scim:schemas:core:2.0:Badge")
+
+    serial: Annotated[str | None, Uniqueness.server, CaseExact.true] = None
+    codes: Annotated[list[str] | None, Uniqueness.server, CaseExact.true] = None
+    nicknames: Annotated[list[str] | None, Uniqueness.server] = None
+    holders: list[BadgeHolder] | None = None
+
+
+def test_each_unique_attribute_gets_a_unique_constraint():
+    """A case exact value gets a unique column, and a value ignoring the case a unique column computed from it."""
+    metadata = MetaData()
+    mappings = generate_mappings(ScimProvider(models=[Badge]), metadata)
+    tables = metadata.tables
+
+    assert tables["badges"].c.serial.unique
+    assert tables["badges_codes"].c.value.unique
+    assert not tables["badges_nicknames"].c.value.unique
+    assert tables["badges_nicknames"].c.value_key.unique
+    assert tables["badges_holders"].c.value_key.unique
+    assert mappings["Badge"]._unconstrained_attributes() == []
+
+
+def test_a_generated_storage_tells_the_attribute_of_a_taken_value(storage, user_type):
+    storage.create(user_type, User(user_name="bjensen"))
+
+    with pytest.raises(
+        UniquenessException, match="^Uniqueness conflict with attribute userName$"
+    ):
+        storage.create(user_type, User(user_name="BJensen"))
+
+
+def test_the_key_of_a_string_ignores_the_type_of_its_column():
+    """A short column type would not hold a lowered value grown longer, and a collation ignoring the accents would refuse élise next to elise."""
+    metadata = MetaData()
+
+    def store(binding):
+        if binding.urn.endswith(":userName"):
+            return String(12)
+        return without_secrets(binding)
+
+    generate_mappings(load_default_provider(), metadata, store=store)
+    users = metadata.tables["users"].c
+
+    assert users.user_name.type.length == 12
+    assert users.user_name_key.type.length is None

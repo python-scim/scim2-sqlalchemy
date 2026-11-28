@@ -8,6 +8,7 @@ from scim2_models import Extension
 from scim2_models import Group
 from scim2_models import User
 from sqlalchemy import Column
+from sqlalchemy import Computed
 from sqlalchemy import DateTime
 from sqlalchemy import Double
 from sqlalchemy import ForeignKey
@@ -29,6 +30,7 @@ from scim2_sqlalchemy import Hashed
 from scim2_sqlalchemy import Link
 from scim2_sqlalchemy import Many
 from scim2_sqlalchemy import ResourceMapping
+from scim2_sqlalchemy import comparison_key
 
 ENTERPRISE = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User"
 
@@ -42,12 +44,18 @@ class Ranked(Extension):
 
 
 TYPES = {
-    str: String().with_variant(String(255), "mariadb"),
+    str: String().with_variant(
+        mysql.VARCHAR(255, charset="utf8mb4", collation="utf8mb4_nopad_bin"), "mariadb"
+    ),
     float: Double(),
     decimal.Decimal: Numeric().with_variant(Numeric(38, 10), "mariadb"),
     datetime.datetime: DateTime().with_variant(mysql.DATETIME(fsp=6), "mariadb"),
 }
-"""The column types of the records, with the lengths and precisions MariaDB needs."""
+"""The column types of the records, with the lengths and precisions MariaDB needs.
+
+The strings differ by code point, so that a unique index tells apart the
+values that differ by their case.
+"""
 
 
 class Base(DeclarativeBase):
@@ -88,6 +96,9 @@ class UserRecord(Base):
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
     external_id: Mapped[str | None]
     user_name: Mapped[str] = mapped_column(unique=True)
+    user_name_key: Mapped[str] = mapped_column(
+        Computed(comparison_key("user_name"), persisted=True), unique=True
+    )
     display_name: Mapped[str | None]
     title: Mapped[str | None]
     nick_name: Mapped[str | None]

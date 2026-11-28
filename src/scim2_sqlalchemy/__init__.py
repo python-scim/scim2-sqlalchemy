@@ -1,3 +1,5 @@
+from .constraints import UniqueConstraintWarning
+from .constraints import comparison_key
 from .generation import generate_mappings
 from .mapping import Attribute
 from .mapping import Entry
@@ -17,5 +19,7 @@ __all__ = [
     "Link",
     "ResourceMapping",
     "SqlAlchemyStorage",
+    "UniqueConstraintWarning",
+    "comparison_key",
     "generate_mappings",
 ]

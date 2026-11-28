@@ -11,14 +11,12 @@ from scim2_models import default_comparison_key
 from scim2_models.path import CompareOperator
 from sqlalchemy import ColumnElement
 from sqlalchemy import Dialect
-from sqlalchemy import FunctionElement
 from sqlalchemy import String
 from sqlalchemy import func
 from sqlalchemy import literal
-from sqlalchemy import literal_column
-from sqlalchemy.ext.compiler import compiles
-from sqlalchemy.sql.compiler import SQLCompiler
 
+from .constraints import _mariadb_form
+from .constraints import _postgresql_form
 from .mapping import _MARIADB
 from .mapping import ResourceMapping
 from .mapping import _Column
@@ -111,26 +109,7 @@ class _Normalizer(_Formed):
 
     def _form(self, column: _Column, expression: Any) -> ColumnElement[Any]:
         """Normalize a string expression to NFC, lowered if the column ignores the case, under the C collation."""
-        normalized = func.normalize(expression, literal_column("NFC"), type_=String)
-        if column.casefolded:
-            normalized = func.normalize(
-                func.lower(normalized), literal_column("NFC"), type_=String
-            )
-        return normalized.collate("C")
-
-
-class _Utf8mb4(FunctionElement[str]):
-    """A string converted to utf8mb4, the character set of the MariaDB collations."""
-
-    type = String()
-    inherit_cache = True
-
-
-@compiles(_Utf8mb4)
-def _compile_utf8mb4(element: _Utf8mb4, compiler: SQLCompiler, **kw: Any) -> str:
-    """Write the conversion of a string to utf8mb4."""
-    (expression,) = element.clauses
-    return f"CONVERT({compiler.process(expression, **kw)} USING utf8mb4)"
+        return _postgresql_form(expression, column.casefolded)
 
 
 class _CodePoints(_Formed):
@@ -145,12 +124,7 @@ class _CodePoints(_Formed):
 
     def _form(self, column: _Column, expression: Any) -> ColumnElement[Any]:
         """Return a string expression in utf8mb4, lowered if the column ignores the case, under a binary collation."""
-        converted: ColumnElement[Any] = _Utf8mb4(expression)
-        if column.casefolded:
-            converted = func.lower(
-                converted.collate("utf8mb4_uca1400_nopad_as_cs"), type_=String
-            )
-        return converted.collate("utf8mb4_nopad_bin")
+        return _mariadb_form(expression, column.casefolded)
 
 
 class _KeyFunction(_Comparator):

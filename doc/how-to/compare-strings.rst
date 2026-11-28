@@ -39,7 +39,8 @@ with their plain form:
 - the superscripts and the subscripts: ``x²`` becomes ``x2``.
 
 The stored values keep their form: only the comparisons change. More values then compare equal. A
-filter on ``ＢＪＥＮＳＥＮ`` finds the user ``bjensen``, and a second user named ``ｂｊｅｎｓｅｎ`` is refused:
+filter on ``ＢＪＥＮＳＥＮ`` finds the user ``bjensen``. The unique constraint of ``userName`` does not
+follow the comparison key, so a second user named ``ｂｊｅｎｓｅｎ`` is accepted:
 
 .. doctest::
    :hide:
@@ -63,7 +64,7 @@ filter on ``ＢＪＥＮＳＥＮ`` finds the user ``bjensen``, and a second use
    >>> response.json["totalResults"]
    1
    >>> client.post("/v2/Users", json={"userName": "ｂｊｅｎｓｅｎ"}).status_code
-   409
+   201
 
 .. doctest::
    :hide:
@@ -83,13 +84,14 @@ The comparisons happen in two places:
 - :doc:`scim2-models <scim2_models:index>` and :doc:`scim2-server <scim2_server:index>` compare in
   Python, with the comparison key itself. They do so for the path filters of PATCH requests, such as
   ``emails[value eq "…"]``, and to find the values a PATCH request adds or removes.
-- The storage compares in SQL, for the filters and the sorts of searches, and for the uniqueness
-  checks.
+- The storage compares in SQL, for the filters and the sorts of searches.
+- The database compares in its unique constraints. A unique column computed with
+  :func:`~scim2_sqlalchemy.comparison_key` follows the default comparison key, never another one.
 
 Both give the same results only when the database follows the comparison key:
 
-- On SQLite, the storage calls the comparison key for each row, and follows it exactly. No index
-  serves these filters.
+- On SQLite, the storage calls the comparison key for each row, and follows it exactly in the
+  filters. No index serves these filters.
 - On PostgreSQL and MariaDB, the storage cannot call the comparison key. It compares the strings
   in the form of the default comparison key, and warns when the policy sets another one. With the comparison key of
   this guide, a search on ``ＢＪＥＮＳＥＮ`` finds nothing, and ``ｂｊｅｎｓｅｎ`` can be created next to

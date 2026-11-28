@@ -68,6 +68,46 @@ writes, such as a column left out of the mapping or mapped as read-only. Creatin
 would then fail in the database. The setter of a property is taken to write the columns that
 its expression reads.
 
+Declare the unique constraints
+------------------------------
+
+The database checks the attributes that the schema makes unique, such as ``userName``. Give each
+of them a unique constraint in the model:
+
+- a ``caseExact`` attribute: ``unique=True`` on its column, or a
+  :class:`~sqlalchemy.schema.UniqueConstraint` or a unique :class:`~sqlalchemy.schema.Index` on
+  this column alone;
+- an attribute that ignores the case: a second column, computed with
+  :func:`~scim2_sqlalchemy.comparison_key`, and ``unique=True``;
+- a unique value of a :class:`~scim2_sqlalchemy.Many`: the same, on the column of the entries;
+- a unique :class:`~scim2_sqlalchemy.Link`: ``unique=True`` on the foreign key that links to the
+  other record, in the association table or in the record.
+
+The ``code`` of a project ignores the case, so the project model computes ``code_key`` from it:
+
+.. literalinclude:: ../_examples/intranet/projects.py
+   :language: python
+   :start-at: code: Mapped[str]
+   :end-before: title: Mapped
+
+On MariaDB, give a ``caseExact`` column a binary collation, such as ``utf8mb4_nopad_bin``. The
+default collations ignore the case, so their unique constraint refuses ``babs`` next to ``Babs``.
+
+The storage warns with a :exc:`~scim2_sqlalchemy.UniqueConstraintWarning` about a unique
+attribute that no constraint of the model covers. It does not see an index that a migration
+creates outside the models. In that case, filter the warning for this attribute:
+
+.. code-block:: python
+
+   import warnings
+   from scim2_sqlalchemy import UniqueConstraintWarning
+
+   warnings.filterwarnings(
+       "ignore", message=".*:Project:code,", category=UniqueConstraintWarning
+   )
+
+For what each database compares, read :doc:`../explanation`.
+
 Map an extension
 ----------------
 

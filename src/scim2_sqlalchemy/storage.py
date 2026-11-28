@@ -3,7 +3,6 @@ from collections.abc import AsyncGenerator
 from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Generator
-from collections.abc import Iterator
 from collections.abc import Mapping
 from collections.abc import Sequence
 from contextlib import asynccontextmanager
@@ -33,9 +32,9 @@ from scim2_server.mapping.conversion import link_entries
 from scim2_server.storage import AsyncScimStorage
 from scim2_server.storage import ScimStorage
 from scim2_server.storage import SearchPage
-from scim2_server.storage import unique_values
+from scim2_server.storage import uniqueness_conflict
 from sqlalchemy import Dialect
-from sqlalchemy import Select
+from sqlalchemy import Table
 from sqlalchemy import inspect
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
@@ -48,13 +47,11 @@ from .conversion import _to_scim
 from .mapping import ResourceMapping
 from .mapping import _as_key
 from .mapping import _Column
-from .query import _id_taken_statement
 from .query import _links_statement
 from .query import _load_statement
 from .query import _records_statement
 from .query import _root_statements
 from .query import _search_statements
-from .query import _taken_statement
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -160,7 +157,7 @@ def _error_code(error: BaseException | None) -> Any:
 
 
 def _translate(exception: DBAPIError) -> None:
-    """Raise the SCIM error of a database error: 409 for a unique value taken or a foreign key broken, 412 for a record changed meanwhile.
+    """Raise the SCIM error of a database error: 409 for a foreign key broken, 412 for a record changed meanwhile.
 
     MariaDB rolls back the whole transaction on a record changed meanwhile.
     Rolling back to the savepoint then fails, and its error holds the first
@@ -169,14 +166,91 @@ def _translate(exception: DBAPIError) -> None:
     code = _error_code(exception.orig)
     if code == _SAVEPOINT_GONE and isinstance(exception.__context__, DBAPIError):
         code = _error_code(exception.__context__.orig)
-    if code in _UNIQUE_VIOLATIONS:
-        raise UniquenessException from exception
     if code in _FOREIGN_KEY_VIOLATIONS:
         raise ConflictException(
             detail="Another record refers to this resource, or it refers to a missing one"
         ) from exception
     if code == _CHANGED_MEANWHILE:
         raise PreconditionFailedException from exception
+
+
+def _violation(error: Any) -> tuple[str | None, str | None, list[str]]:
+    """Return the table, the constraint and the columns of a unique violation, as far as the database tells them.
+
+    PostgreSQL tells the table and the constraint. MariaDB tells the
+    constraint at the end of its message, after the value, and MySQL
+    prefixes it with the table. SQLite tells the columns, or the index of an
+    expression. Another driver tells nothing the storage reads.
+    """
+    diag = getattr(error, "diag", None)
+    if diag is not None:
+        return diag.table_name, diag.constraint_name, []
+    message = str(error.args[-1])
+    if isinstance(_error_code(error), int):
+        key = message.rpartition(" for key '")[2].removesuffix("'")
+        table, _, name = key.rpartition(".")
+        return table or None, name, []
+    if getattr(error, "sqlite_errorname", None) is None:
+        return None, None, []
+    failed = message.partition(": ")[2]
+    if failed.startswith("index '"):
+        return None, failed.removeprefix("index '").removesuffix("'"), []
+    columns = [column.strip().partition(".") for column in failed.split(",")]
+    return columns[0][0], None, [column for _, _, column in columns]
+
+
+def _constraint_columns(inspector: Any, table: Table, name: str) -> list[str]:
+    """Return the columns of a unique constraint, a unique index or the primary key of a table, by its name."""
+    constraints = [
+        *inspector.get_unique_constraints(table.name, schema=table.schema),
+        *(
+            index
+            for index in inspector.get_indexes(table.name, schema=table.schema)
+            if index["unique"]
+        ),
+    ]
+    for constraint in constraints:
+        if constraint["name"] == name:
+            return list(constraint["column_names"])
+    primary = inspector.get_pk_constraint(table.name, schema=table.schema)
+    if name in (primary["name"], "PRIMARY"):
+        return list(primary["constrained_columns"])
+    return []
+
+
+def _violated_columns(
+    connection: Any, error: Any, tables: list[Table], record: Table | None
+) -> list[tuple[Table, str]]:
+    """Return the table and the name of each column of the constraint a unique violation breaks, or nothing when it is unclear.
+
+    MariaDB names the constraint without its table, and two tables may have
+    a constraint of the same name, such as PRIMARY: the table of the record
+    comes first, as the database numbers the entries of the other tables.
+    """
+    table_name, name, columns = _violation(error)
+    if columns:
+        return [
+            (table, column)
+            for table in tables
+            if table.name == table_name
+            for column in columns
+        ]
+    if name is None:
+        return []
+    inspector = inspect(connection)
+    matches = [
+        (table, found)
+        for table in tables
+        if table_name in (None, table.name)
+        for found in [_constraint_columns(inspector, table, name)]
+        if found
+    ]
+    if len(matches) > 1:
+        matches = [(table, found) for table, found in matches if table is record]
+    if len(matches) != 1:
+        return []
+    table, found = matches[0]
+    return [(table, column) for column in found]
 
 
 class _StorageBase:
@@ -211,6 +285,17 @@ class _StorageBase:
         links = [mapping._targets(self.mappings) for mapping in self.mappings.values()]
         for mapping, targets in zip(self.mappings.values(), links, strict=True):
             mapping._bind(targets)
+        for mapping in self.mappings.values():
+            mapping._check_constraints()
+
+    @staticmethod
+    def _conflict(
+        attributes: dict[tuple[Table, str], Any], columns: list[tuple[Table, str]]
+    ) -> UniquenessException:
+        """Return the 409 of a unique violation, telling the attribute when a single column of its constraint holds it."""
+        if len(columns) == 1 and columns[0] in attributes:
+            return uniqueness_conflict(attributes[columns[0]])
+        return UniquenessException()
 
     def _mapping(self, resource_type: ResourceType) -> ResourceMapping:
         """Return the mapping of a resource type."""
@@ -357,48 +442,6 @@ class _StorageBase:
             )
         return self._comparators[dialect.name]
 
-    def _unique_statements(
-        self,
-        resource: Resource[Any],
-        comparator: _Comparator,
-        stored: Resource[Any] | None,
-        record: Any,
-    ) -> Iterator[Select[Any]]:
-        """Yield the statements finding another record holding a unique value of the resource.
-
-        Per RFC 7643 erratum 8279, a value is looked for in every mapping
-        storing its attribute, whatever their resource type. stored and record
-        are the resource an update changes and its record, and None for a new
-        one. A value the stored resource already holds is not checked: another
-        application may have stored a value that clashes with it, and the
-        record must remain writable.
-        """
-        held = {} if stored is None else unique_values(stored, self._policy)
-        for urn, pairs in unique_values(resource, self._policy).items():
-            kept = [comparable for _, comparable in held.get(urn, [])]
-            values = [
-                value
-                for value, comparable in pairs
-                if comparable is not None and comparable not in kept
-            ]
-            if not values:
-                continue
-            for mapping in self.mappings.values():
-                binding = mapping._unique_attributes().get(urn)
-                if binding is not None:
-                    yield _taken_statement(mapping, binding, values, comparator, record)
-
-    def _id_statements(self, resource_id: str) -> Iterator[Select[Any]]:
-        """Yield the statements finding a record of any mapping with an identifier.
-
-        Per RFC 7643 §3.1, an identifier is unique across the resources of
-        every resource type.
-        """
-        for mapping in self.mappings.values():
-            statement = _id_taken_statement(mapping, resource_id)
-            if statement is not None:
-                yield statement
-
     @staticmethod
     def _clear_entries(mapping: ResourceMapping, record: Any) -> bool:
         """Remove the entries a record owns before an update, and tell whether it had any.
@@ -481,6 +524,11 @@ class SqlAlchemyStorage(_StorageBase, ScimStorage):
         of the transaction.
     :raises ValueError: When a resource type has no mapping, or when a
         mapping has no version and no key is given.
+
+    The storage warns with a :exc:`~scim2_sqlalchemy.UniqueConstraintWarning` about each
+    unique attribute that no unique constraint of the models covers: the
+    database checks the unique values, so two resources could hold the same
+    value.
     """
 
     supports_cursors = True
@@ -527,9 +575,14 @@ class SqlAlchemyStorage(_StorageBase, ScimStorage):
         ...         return str(uuid.uuid5(USERS, resource.user_name))
 
         The storage calls it once for each new resource, after checking the
-        resource, and does not call it for a resource it refuses. Per
-        :rfc:`7643#section-3.1`, an identifier is unique across all the resource
-        types: an identifier that another resource holds raises a 409.
+        resource. The database checks the unique values when the storage
+        writes the resource, after this method. So this method can run for a
+        resource that the database then refuses with a 409.
+
+        An identifier that another resource of the same type holds raises a
+        409. Per :rfc:`7643#section-3.1`, an identifier is unique across all the
+        resource types, but the storage does not check it: choose identifiers
+        that cannot clash, such as UUIDs.
 
         The storage stores the identifier in the type of its column, and the
         created resource has the identifier as the column gives it back. For
@@ -598,18 +651,15 @@ class SqlAlchemyStorage(_StorageBase, ScimStorage):
         """Store a new resource, and return it as stored."""
         mapping = self._mapping(resource_type)
         self._check_storable(resource_type, resource, None)
-        self._check_uniqueness(resource, None, None)
         links = self._links(mapping, resource)
         resource_id = self.generate_id(resource_type, resource)
-        if resource_id is not None:
-            self._check_id(resource_id)
         record = self._new_record(resource_type, resource_id)
 
         def change() -> None:
             self.session().add(record)
             _from_scim(mapping, resource, record, links, creating=True)
 
-        self._flush(change)
+        self._flush(mapping, change)
         return self.get(resource_type, str(getattr(record, mapping._id.key)))
 
     def update(
@@ -625,7 +675,6 @@ class SqlAlchemyStorage(_StorageBase, ScimStorage):
         stored = self._to_scim(resource_type, record)
         self._check_version(resource_type, record, expected_version, stored)
         self._check_storable(resource_type, resource, stored)
-        self._check_uniqueness(resource, stored, record)
         links = self._links(mapping, resource)
 
         def change() -> None:
@@ -633,7 +682,7 @@ class SqlAlchemyStorage(_StorageBase, ScimStorage):
                 self.session().flush()
             self._write_record(mapping, resource, record, links)
 
-        self._flush(change)
+        self._flush(mapping, change)
         return self.get(resource_type, resource.id)  # type: ignore[arg-type]
 
     def delete(
@@ -646,7 +695,7 @@ class SqlAlchemyStorage(_StorageBase, ScimStorage):
         """Delete a resource."""
         record = self._load(resource_type, resource_id, locked=True)
         self._check_version(resource_type, record, expected_version)
-        self._flush(lambda: self.session().delete(record))
+        self._flush(self._mapping(resource_type), lambda: self.session().delete(record))
 
     def _load(
         self,
@@ -670,23 +719,6 @@ class SqlAlchemyStorage(_StorageBase, ScimStorage):
         if record is None or not _has_text_id(mapping._id, record, resource_id):
             raise self._not_found(resource_type, resource_id)
         return record
-
-    def _check_uniqueness(
-        self, resource: Resource[Any], stored: Resource[Any] | None, record: Any
-    ) -> None:
-        """Refuse a resource with a unique value another resource already has."""
-        session = self.session()
-        comparator = self._ready_comparator(session)
-        statements = self._unique_statements(resource, comparator, stored, record)
-        for statement in statements:
-            if session.scalar(statement) is not None:
-                raise UniquenessException
-
-    def _check_id(self, resource_id: str) -> None:
-        """Refuse an identifier another resource already has."""
-        for statement in self._id_statements(resource_id):
-            if self.session().scalar(statement) is not None:
-                raise UniquenessException
 
     def _ready_comparator(self, session: Session) -> _Comparator:
         """Return how the database of the session compares strings, ready to compare them."""
@@ -714,13 +746,12 @@ class SqlAlchemyStorage(_StorageBase, ScimStorage):
             links |= assign_links(found, entries, self._policy)
         return links
 
-    def _flush(self, change: Callable[[], None]) -> None:
-        """Apply a change in a savepoint, and flush it.
+    def _flush(self, mapping: ResourceMapping, change: Callable[[], None]) -> None:
+        """Apply a change of a resource in a savepoint, and flush it.
 
         A version changed in the meantime by another transaction raises a 412.
-        A unique value taken in the meantime raises a 409, as does a value
-        the unique constraint of the database refuses, such as a value that
-        differs only by its accents under a collation ignoring them. A
+        A value that a unique constraint of the database refuses raises a
+        409, which tells the attribute when the constraint covers it alone. A
         foreign key the change breaks raises a 409 too, such as a record
         outside SCIM still referring to a deleted resource.
         """
@@ -732,6 +763,16 @@ class SqlAlchemyStorage(_StorageBase, ScimStorage):
         except StaleDataError as exception:
             raise PreconditionFailedException from exception
         except DBAPIError as exception:
+            if _error_code(exception.orig) in _UNIQUE_VIOLATIONS:
+                attributes = mapping._unique_columns()
+                tables = list(dict.fromkeys(table for table, _ in attributes))
+                columns = _violated_columns(
+                    session.connection(),
+                    exception.orig,
+                    tables,
+                    mapping._record_table(),
+                )
+                raise self._conflict(attributes, columns) from exception
             _translate(exception)
             raise
 
@@ -789,7 +830,7 @@ class AsyncSqlAlchemyStorage(_StorageBase, AsyncScimStorage):
         instance to create the account in another service and take its
         identifier. A write that fails afterwards, such as with a 409 from the
         database, does not undo what the method did: override
-        :meth:`create` to handle it.
+        :meth:`create` to undo it.
         """
         return None
 
@@ -848,18 +889,15 @@ class AsyncSqlAlchemyStorage(_StorageBase, AsyncScimStorage):
         """Store a new resource, and return it as stored."""
         mapping = self._mapping(resource_type)
         self._check_storable(resource_type, resource, None)
-        await self._check_uniqueness(resource, None, None)
         links = await self._links(mapping, resource)
         resource_id = await self.generate_id(resource_type, resource)
-        if resource_id is not None:
-            await self._check_id(resource_id)
         record = self._new_record(resource_type, resource_id)
 
         async def change() -> None:
             self.session().add(record)
             _from_scim(mapping, resource, record, links, creating=True)
 
-        await self._flush(change)
+        await self._flush(mapping, change)
         return await self.get(resource_type, str(getattr(record, mapping._id.key)))
 
     async def update(
@@ -875,7 +913,6 @@ class AsyncSqlAlchemyStorage(_StorageBase, AsyncScimStorage):
         stored = self._to_scim(resource_type, record)
         self._check_version(resource_type, record, expected_version, stored)
         self._check_storable(resource_type, resource, stored)
-        await self._check_uniqueness(resource, stored, record)
         links = await self._links(mapping, resource)
 
         async def change() -> None:
@@ -883,7 +920,7 @@ class AsyncSqlAlchemyStorage(_StorageBase, AsyncScimStorage):
                 await self.session().flush()
             self._write_record(mapping, resource, record, links)
 
-        await self._flush(change)
+        await self._flush(mapping, change)
         return await self.get(resource_type, resource.id)  # type: ignore[arg-type]
 
     async def delete(
@@ -900,7 +937,7 @@ class AsyncSqlAlchemyStorage(_StorageBase, AsyncScimStorage):
         async def change() -> None:
             await self.session().delete(record)
 
-        await self._flush(change)
+        await self._flush(self._mapping(resource_type), change)
 
     async def _load(
         self,
@@ -925,23 +962,6 @@ class AsyncSqlAlchemyStorage(_StorageBase, AsyncScimStorage):
             raise self._not_found(resource_type, resource_id)
         return record
 
-    async def _check_uniqueness(
-        self, resource: Resource[Any], stored: Resource[Any] | None, record: Any
-    ) -> None:
-        """Refuse a resource with a unique value another resource already has."""
-        session = self.session()
-        comparator = await self._ready_comparator(session)
-        statements = self._unique_statements(resource, comparator, stored, record)
-        for statement in statements:
-            if await session.scalar(statement) is not None:
-                raise UniquenessException
-
-    async def _check_id(self, resource_id: str) -> None:
-        """Refuse an identifier another resource already has."""
-        for statement in self._id_statements(resource_id):
-            if await self.session().scalar(statement) is not None:
-                raise UniquenessException
-
     async def _ready_comparator(self, session: "AsyncSession") -> _Comparator:
         """Return how the database of the session compares strings, ready to compare them."""
         connection = await session.connection()
@@ -965,8 +985,10 @@ class AsyncSqlAlchemyStorage(_StorageBase, AsyncScimStorage):
             links |= assign_links(found, entries, self._policy)
         return links
 
-    async def _flush(self, change: Callable[[], Awaitable[None]]) -> None:
-        """Apply a change in a savepoint, and flush it, as the synchronous storage does."""
+    async def _flush(
+        self, mapping: ResourceMapping, change: Callable[[], Awaitable[None]]
+    ) -> None:
+        """Apply a change of a resource in a savepoint, and flush it, as the synchronous storage does."""
         session = self.session()
         try:
             async with session.begin_nested():
@@ -975,5 +997,13 @@ class AsyncSqlAlchemyStorage(_StorageBase, AsyncScimStorage):
         except StaleDataError as exception:
             raise PreconditionFailedException from exception
         except DBAPIError as exception:
+            if _error_code(exception.orig) in _UNIQUE_VIOLATIONS:
+                attributes = mapping._unique_columns()
+                tables = list(dict.fromkeys(table for table, _ in attributes))
+                connection = await session.connection()
+                columns = await connection.run_sync(
+                    _violated_columns, exception.orig, tables, mapping._record_table()
+                )
+                raise self._conflict(attributes, columns) from exception
             _translate(exception)
             raise

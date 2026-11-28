@@ -23,6 +23,7 @@ from sqlalchemy import ColumnElement
 from sqlalchemy import Dialect
 from sqlalchemy import Enum as SqlEnum
 from sqlalchemy import String
+from sqlalchemy import Table
 from sqlalchemy import Uuid
 from sqlalchemy import cast
 from sqlalchemy import func
@@ -41,6 +42,10 @@ from sqlalchemy.sql.functions import FunctionElement
 from sqlalchemy.sql.visitors import iterate
 from sqlalchemy.types import TypeDecorator
 from sqlalchemy.types import TypeEngine
+
+from .constraints import UniqueConstraintWarning
+from .constraints import _constrained
+from .constraints import _key_columns
 
 _MARIADB = ("mysql", "mariadb")
 """The names of the dialects connecting to MariaDB."""
@@ -100,6 +105,43 @@ def _table_column(expression: Any) -> Column[Any] | None:
     columns = getattr(getattr(expression, "property", None), "columns", None)
     column = columns[0] if columns else None
     return column if isinstance(column, Column) else None
+
+
+def _constrained_column(column: "_Column", collection: Any) -> bool:
+    """Tell whether a unique constraint covers a column, as the storage compares its values.
+
+    The value of a Link is the identifier of a record, so the constraint
+    must cover the foreign key that links to it. A record holding the
+    foreign key to its owner has one owner.
+    """
+    if collection is not None and not collection.owned:
+        relationship = collection.relationship_property
+        keys = _link_keys(relationship)
+        return relationship.direction is ONETOMANY or (
+            len(keys) == 1 and _constrained(keys[0], casefolded=False)
+        )
+    table_column = _table_column(column.expression)
+    return table_column is not None and _constrained(table_column, column.casefolded)
+
+
+def _link_keys(relationship: RelationshipProperty[Any]) -> list[Any]:
+    """Return the foreign keys a link writes, none when the linked record holds the foreign key to its owner."""
+    if relationship.direction is ONETOMANY:
+        return []
+    if relationship.direction is MANYTOONE:
+        return list(relationship.local_columns)
+    pairs = relationship.secondary_synchronize_pairs or []
+    return [column for _, column in pairs]
+
+
+def _holding_columns(column: "_Column", collection: Any) -> list[Column[Any]]:
+    """Return the columns whose unique constraint refuses a value of an attribute."""
+    if collection is not None and not collection.owned:
+        return _link_keys(collection.relationship_property)
+    table_column = _table_column(column.expression)
+    if table_column is None:
+        return []
+    return [table_column, *_key_columns(table_column)]
 
 
 def _needs_value(column: Column[Any]) -> bool:
@@ -458,6 +500,7 @@ class ResourceMapping(core.ResourceMapping):
             raise ValueError("\n".join(errors))
         for problem in problems:
             warnings.warn(problem.message, stacklevel=2)
+        self._constraints_checked = False
 
     def schemas(self) -> list[Schema]:
         """Return the schemas of the resources, restricted to what the mapping stores.
@@ -645,6 +688,57 @@ class ResourceMapping(core.ResourceMapping):
                 column.nullable for column in relationship.local_columns
             )
         return collection
+
+    def _check_constraints(self) -> None:
+        """Warn once about each unique attribute that no unique constraint covers, once its links are bound."""
+        if self._constraints_checked:
+            return
+        self._constraints_checked = True
+        for urn in self._unconstrained_attributes():
+            warnings.warn(
+                f"No unique constraint covers the unique attribute {urn}, "
+                "so two resources can hold the same value",
+                UniqueConstraintWarning,
+                stacklevel=4,
+            )
+
+    def _unique_fields(self) -> list[tuple[Any, Any]]:
+        """Return the columns of the unique attributes, with the collection holding each, or None."""
+        unique = self.unique_attributes()
+        columns: list[tuple[Any, Any]] = [
+            *((column, None) for column in self._columns.values()),
+            *(
+                (column, collection)
+                for collection in self._all_collections()
+                for column in collection.columns.values()
+            ),
+        ]
+        return [
+            (column, collection)
+            for column, collection in columns
+            if column.binding.urn in unique
+        ]
+
+    def _unconstrained_attributes(self) -> list[str]:
+        """Return the URN of the unique attributes that no unique constraint of the database covers."""
+        return [
+            column.binding.urn
+            for column, collection in self._unique_fields()
+            if not _constrained_column(column, collection)
+        ]
+
+    def _unique_columns(self) -> dict[tuple[Table, str], AttributeBinding]:
+        """Return the unique attributes and the id, by the table and the name of a column whose unique constraint refuses their values."""
+        return {
+            (key.table, key.name): column.binding
+            for column, collection in [(self._id, None), *self._unique_fields()]
+            for key in _holding_columns(column, collection)
+        }
+
+    def _record_table(self) -> Table | None:
+        """Return the table holding the identifier, or None when a property gives it."""
+        column = _table_column(self._id.expression)
+        return None if column is None else column.table
 
     def _check_record(self) -> Problems:
         """Refuse an identifier column that can hold NULL, and a version that is not the version counter of the mapper."""
