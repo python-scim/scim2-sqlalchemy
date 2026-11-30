@@ -68,12 +68,25 @@ def test_a_decomposed_value_matches_its_composed_form(storage, user_type, databa
     assert user_names(storage, user_type, filter='userName eq "José"') == ["Jose\u0301"]
 
 
-def test_a_decomposed_value_is_taken(storage, user_type):
-    """The uniqueness check compares the values in NFC. On MariaDB, the unique constraint of the column catches it."""
+def test_a_decomposed_value_is_taken_on_postgresql(storage, user_type, database_url):
+    """The comparison key of PostgreSQL normalizes the values to NFC."""
+    if not database_url.startswith("postgresql"):
+        pytest.skip("SQLite and MariaDB do not normalize the values in their index")
     storage.create(user_type, UserModel(user_name="José"))
 
     with pytest.raises(UniquenessException):
         storage.create(user_type, UserModel(user_name="Jose\u0301"))
+
+
+def test_a_decomposed_value_is_new_for_the_index_of_sqlite_and_mariadb(
+    storage, user_type, database_url
+):
+    """The filters find José in both forms, but the unique column holds each form as written."""
+    if database_url.startswith("postgresql"):
+        pytest.skip("PostgreSQL normalizes the values in its index")
+    storage.create(user_type, UserModel(user_name="José"))
+
+    storage.create(user_type, UserModel(user_name="Jose\u0301"))
 
 
 @pytest.mark.parametrize(
@@ -151,8 +164,20 @@ def test_sqlite_compares_with_the_key_of_the_policy(
     storage.create(user_type, UserModel(user_name="Straße"))
 
     assert user_names(storage, user_type, filter='userName eq "STRASSE"') == ["Straße"]
+
+
+def test_the_index_of_sqlite_only_lowers_ascii_letters(
+    storage, user_type, database_url
+):
+    """The filters find Élise and élise equal, but lower() of SQLite keeps É."""
+    if not database_url.startswith("sqlite"):
+        pytest.skip("PostgreSQL and MariaDB lower every letter")
+    storage.create(user_type, UserModel(user_name="Élise"))
+
+    storage.create(user_type, UserModel(user_name="élise"))
+
     with pytest.raises(UniquenessException):
-        storage.create(user_type, UserModel(user_name="strasse"))
+        storage.create(user_type, UserModel(user_name="éLISE"))
 
 
 @pytest.fixture
@@ -287,17 +312,17 @@ def test_the_database_approaches_the_default_key(session, database_url, value):
 
 
 LINGUISTIC_COLLATIONS = {
-    "postgresql": 'ALTER TABLE users ALTER COLUMN user_name TYPE varchar COLLATE "und-x-icu"',
-    "mariadb": "ALTER TABLE users MODIFY user_name VARCHAR(255) NOT NULL COLLATE utf8mb4_uca1400_as_ci",
+    "postgresql": 'ALTER TABLE users ALTER COLUMN display_name TYPE varchar COLLATE "und-x-icu"',
+    "mariadb": "ALTER TABLE users MODIFY display_name VARCHAR(255) COLLATE utf8mb4_uca1400_as_ci",
 }
-"""The statement giving the names of the users a collation that orders é before f."""
+"""The statement giving the display names of the users a collation that orders é before f."""
 
 
 @pytest.mark.parametrize(
     ("parameters", "expected"),
     [
-        ({"sort_by": "userName"}, ["e", "f", "é"]),
-        ({"filter": 'userName lt "f"'}, ["e"]),
+        ({"sort_by": "displayName"}, ["e", "f", "é"]),
+        ({"filter": 'displayName lt "f"'}, ["e"]),
     ],
 )
 def test_the_database_orders_strings_by_code_point(
@@ -309,7 +334,7 @@ def test_the_database_orders_strings_by_code_point(
     session.execute(text(LINGUISTIC_COLLATIONS[session.connection().dialect.name]))
     storage = sync_storage_factory()
     for name in ("é", "f", "e"):
-        storage.create(user_type, UserModel(user_name=name))
+        storage.create(user_type, UserModel(user_name=name, display_name=name))
 
     assert user_names(storage, user_type, **parameters) == expected
 

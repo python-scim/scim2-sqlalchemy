@@ -1,4 +1,4 @@
-"""The tables of an intranet application, before it serves SCIM."""
+"""The tables of an intranet application, ready to serve SCIM."""
 
 import datetime
 import hashlib
@@ -6,6 +6,7 @@ import os
 import uuid
 
 from sqlalchemy import Column
+from sqlalchemy import Computed
 from sqlalchemy import ForeignKey
 from sqlalchemy import Table
 from sqlalchemy import func
@@ -14,6 +15,8 @@ from sqlalchemy.orm import DeclarativeBase
 from sqlalchemy.orm import Mapped
 from sqlalchemy.orm import mapped_column
 from sqlalchemy.orm import relationship
+
+from scim2_sqlalchemy import comparison_key
 
 
 def hash_password(password):
@@ -41,7 +44,10 @@ class Account(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
     external_id: Mapped[str | None]
-    login: Mapped[str] = mapped_column(unique=True)
+    login: Mapped[str]
+    login_key: Mapped[str | None] = mapped_column(
+        Computed(comparison_key("login"), persisted=True), unique=True
+    )
     first_name: Mapped[str | None]
     last_name: Mapped[str | None]
     active: Mapped[bool | None] = mapped_column(default=True)

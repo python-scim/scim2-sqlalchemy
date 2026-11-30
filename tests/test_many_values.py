@@ -11,6 +11,7 @@ from scim2_models import MutabilityException
 from scim2_models import Required
 from scim2_models import SearchRequest
 from scim2_models import User
+from sqlalchemy import Computed
 from sqlalchemy import ForeignKey
 from sqlalchemy import create_engine
 from sqlalchemy.orm import DeclarativeBase
@@ -22,6 +23,7 @@ from sqlalchemy.orm import relationship
 from scim2_sqlalchemy import Attribute
 from scim2_sqlalchemy import Many
 from scim2_sqlalchemy import ResourceMapping
+from scim2_sqlalchemy import comparison_key
 
 from .models import TYPES
 
@@ -47,7 +49,10 @@ class TaggedUser(Base):
     __tablename__ = "tagged_users"
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
-    user_name: Mapped[str] = mapped_column(unique=True)
+    user_name: Mapped[str]
+    user_name_key: Mapped[str | None] = mapped_column(
+        Computed(comparison_key("user_name"), persisted=True), unique=True
+    )
     created: Mapped[datetime.datetime]
     last_modified: Mapped[datetime.datetime]
     version: Mapped[int] = mapped_column()

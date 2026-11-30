@@ -17,6 +17,7 @@ from scim2_models import ScimProvider
 from scim2_models import Uniqueness
 from sqlalchemy import Boolean
 from sqlalchemy import Column
+from sqlalchemy import Computed
 from sqlalchemy import DateTime
 from sqlalchemy import Double
 from sqlalchemy import ForeignKey
@@ -32,6 +33,7 @@ from sqlalchemy.orm import mapped_column
 from sqlalchemy.orm import relationship
 from sqlalchemy.types import TypeEngine
 
+from .constraints import comparison_key
 from .mapping import _MARIADB
 from .mapping import _MARIADB_TEXT
 from .mapping import Link
@@ -418,8 +420,6 @@ class _Generator:
                         key,
                         attribute_urn,
                         nullable=not required,
-                        unique=attribute.uniqueness
-                        in (Uniqueness.server, Uniqueness.global_),
                     )
                     if mapped is not None:
                         record_class.attributes.append((path, mapped))
@@ -453,23 +453,61 @@ class _Generator:
         urn: str,
         *,
         nullable: bool = True,
-        unique: bool = False,
     ) -> Callable[[], Any] | None:
         """Add the column of a simple attribute, and return what maps it, or None when it is not stored."""
         decision = self.decisions.get(urn, False)
         if decision is False:
             return None
         key = _fit(key)
+        self._add_column(
+            record_class,
+            key,
+            self._type(attribute, decision),
+            attribute,
+            path,
+            nullable,
+        )
+        return self._getter(name, key)
+
+    @staticmethod
+    def _add_column(
+        record_class: _Class,
+        key: str,
+        sql_type: TypeEngine[Any],
+        attribute: Any,
+        path: str,
+        nullable: bool,
+    ) -> None:
+        """Add the column of an attribute, with the unique constraint the storage needs.
+
+        A unique string ignoring the case gets a unique column computed from
+        its comparison key, as the storage compares its values. The key is a
+        string without length under a binary collation, whatever the type of
+        the attribute, so that it compares by code point and holds a value
+        that lowering makes longer. MariaDB refuses NOT NULL on a computed
+        column.
+        """
+        unique = attribute.uniqueness in (Uniqueness.server, Uniqueness.global_)
+        casefolded = (
+            attribute.type == SchemaAttribute.Type.string and not attribute.case_exact
+        )
         record_class.add(
             key,
             mapped_column(
-                self._type(attribute, decision),
-                nullable=nullable,
-                unique=unique or None,
+                sql_type, nullable=nullable, unique=(unique and not casefolded) or None
             ),
             path,
         )
-        return self._getter(name, key)
+        if unique and casefolded:
+            record_class.add(
+                _fit(f"{key}_key"),
+                mapped_column(
+                    _string(),
+                    Computed(comparison_key(key), persisted=True),
+                    unique=True,
+                ),
+                path,
+            )
 
     @staticmethod
     def _type(attribute: Any, decision: bool | TypeEngine[Any]) -> TypeEngine[Any]:
@@ -584,11 +622,8 @@ class _Generator:
     ) -> None:
         """Add the child table of a multi-valued simple attribute, with a value column."""
         child, key = self._child(name, record_class, path, key)
-        child.add(
-            "value",
-            mapped_column(self._type(attribute, self.decisions[urn]), nullable=False),
-            path,
-        )
+        sql_type = self._type(attribute, self.decisions[urn])
+        self._add_column(child, "value", sql_type, attribute, path, nullable=False)
         self._make(child)
         getter = self._getter(name, key)
         value = self._getter(child.name, "value")
@@ -704,8 +739,10 @@ def generate_mappings(
     ``members`` of the groups. A multi-valued sub-attribute is not stored
     either, nor a write-only attribute other than a single string. A column
     holds ``NOT NULL`` for a required attribute of the core schema, and
-    ``UNIQUE`` for an attribute unique on the server. The table and column
-    names longer than 63 characters are shortened.
+    ``UNIQUE`` for an attribute unique on the server. A unique string that
+    ignores the case, such as ``userName``, gets a second column, computed
+    with :func:`~scim2_sqlalchemy.comparison_key` and ``UNIQUE``. The table
+    and column names longer than 63 characters are shortened.
 
     ``store`` decides how each attribute is kept. It receives the
     :class:`~scim2_models.AttributeBinding` of the attribute, and returns:

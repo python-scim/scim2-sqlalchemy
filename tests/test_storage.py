@@ -20,6 +20,11 @@ from scim2_models import Returned
 from scim2_models import SearchRequest
 from scim2_models import UniquenessException
 from scim2_models import User
+from sqlalchemy import Column
+from sqlalchemy import Integer
+from sqlalchemy import MetaData
+from sqlalchemy import String
+from sqlalchemy import Table
 from sqlalchemy import create_engine
 from sqlalchemy import func
 from sqlalchemy import select
@@ -34,7 +39,11 @@ from scim2_sqlalchemy import Link
 from scim2_sqlalchemy import Many
 from scim2_sqlalchemy import ResourceMapping
 from scim2_sqlalchemy import SqlAlchemyStorage
+from scim2_sqlalchemy import UniqueConstraintWarning
+from scim2_sqlalchemy import storage as storage_module
 from scim2_sqlalchemy.storage import _translate
+from scim2_sqlalchemy.storage import _violated_columns
+from scim2_sqlalchemy.storage import _violation
 
 from .models import ENTERPRISE
 from .models import RANKED
@@ -744,20 +753,14 @@ def test_a_string_is_stored_in_an_integer_column_through_a_property(
     assert [resource.user_name for resource in found] == ["a"]
 
 
-class TakenMeanwhile:
-    """Skip the uniqueness check, as when another transaction takes the value right after it."""
-
-    def _unique_statements(self, resource, comparator, stored, record):
-        return iter(())
-
-
-def test_a_value_taken_meanwhile_raises_a_409(storage_factory, user_type):
-    """The unique constraint of the database catches what the check missed."""
+def test_two_writes_of_a_value_raise_a_409(storage_factory, user_type):
+    """Two storages write the same name: the unique constraint of the database refuses the second."""
     storage_factory().create(user_type, UserModel(user_name="bjensen"))
-    storage = storage_factory(mixins=[TakenMeanwhile])
 
-    with pytest.raises(UniquenessException):
-        storage.create(user_type, UserModel(user_name="bjensen"))
+    with pytest.raises(
+        UniquenessException, match="^Uniqueness conflict with attribute userName$"
+    ):
+        storage_factory().create(user_type, UserModel(user_name="bjensen"))
 
 
 def test_a_resource_without_a_value_its_column_needs_is_refused(
@@ -825,21 +828,133 @@ class DriverError(Exception):
         self.__dict__.update(attributes)
 
 
+class Diagnostic:
+    """The diagnostic of a PostgreSQL error."""
+
+    table_name = "users"
+    constraint_name = "users_user_name_key_key"
+
+
 @pytest.mark.parametrize(
-    "error",
+    ("error", "expected"),
     [
-        DriverError("duplicate key", sqlstate="23505"),
-        DriverError("duplicate key", pgcode="23505"),
-        DriverError("UNIQUE failed", sqlite_errorname="SQLITE_CONSTRAINT_UNIQUE"),
-        DriverError(1062, "Duplicate entry", sqlstate="23000"),
-        DriverError("Duplicate entry", errno=1062, sqlstate="23000"),
+        (
+            DriverError("duplicate key", sqlstate="23505", diag=Diagnostic()),
+            ("users", "users_user_name_key_key", []),
+        ),
+        (
+            DriverError("duplicate key", pgcode="23505", diag=Diagnostic()),
+            ("users", "users_user_name_key_key", []),
+        ),
+        (
+            DriverError(
+                "UNIQUE constraint failed: users.user_name_key",
+                sqlite_errorname="SQLITE_CONSTRAINT_UNIQUE",
+            ),
+            ("users", None, ["user_name_key"]),
+        ),
+        (
+            DriverError(
+                "UNIQUE constraint failed: groups.display_name, groups.external_id",
+                sqlite_errorname="SQLITE_CONSTRAINT_UNIQUE",
+            ),
+            ("groups", None, ["display_name", "external_id"]),
+        ),
+        (
+            DriverError(
+                "UNIQUE constraint failed: index 'users_lowered_name'",
+                sqlite_errorname="SQLITE_CONSTRAINT_UNIQUE",
+            ),
+            (None, "users_lowered_name", []),
+        ),
+        (
+            DriverError(
+                1062,
+                "Duplicate entry 'a' for key 'b'' for key 'user_name_key'",
+                sqlstate="23000",
+            ),
+            (None, "user_name_key", []),
+        ),
+        (
+            DriverError(
+                "Duplicate entry 'a' for key 'users.user_name_key'",
+                errno=1062,
+                sqlstate="23000",
+            ),
+            ("users", "user_name_key", []),
+        ),
+        (
+            DriverError("duplicate key value", sqlstate="23505"),
+            (None, None, []),
+        ),
     ],
-    ids=["psycopg", "psycopg2", "sqlite3", "PyMySQL", "MariaDB Connector"],
+    ids=[
+        "psycopg",
+        "psycopg2",
+        "sqlite3",
+        "sqlite3 with several columns",
+        "sqlite3 with an index",
+        "PyMySQL",
+        "MySQL",
+        "a driver without diagnostic",
+    ],
 )
-def test_a_unique_value_taken_raises_a_409_whatever_the_driver(error):
-    """Each driver tells a unique value taken its own way."""
-    with pytest.raises(UniquenessException):
-        _translate(IntegrityError("INSERT", {}, error))
+def test_each_driver_tells_the_constraint_of_a_unique_value_taken(error, expected):
+    """The value in the message of MariaDB may look like the end of the message."""
+    assert _violation(error) == expected
+
+
+def test_a_violation_without_constraint_names_no_column():
+    """The storage does not read the message of an unknown driver, which may hold the value."""
+    error = DriverError("duplicate key value", sqlstate="23505")
+
+    assert _violated_columns(None, error, [], None) == []
+
+
+class Reflected:
+    """An inspector of MariaDB tables, which name each constraint after its column."""
+
+    def __init__(self, tables):
+        self.tables = tables
+
+    def get_unique_constraints(self, table, schema=None):
+        return [{"name": name, "column_names": [name]} for name in self.tables[table]]
+
+    def get_indexes(self, table, schema=None):
+        return []
+
+    def get_pk_constraint(self, table, schema=None):
+        return {"name": None, "constrained_columns": ["id"]}
+
+
+MARIADB_TABLES = MetaData()
+USERS = Table("users", MARIADB_TABLES, Column("id", Integer, primary_key=True))
+ALIASES = Table("users_aliases", MARIADB_TABLES, Column("value", String))
+NICKNAMES = Table("users_nicknames", MARIADB_TABLES, Column("value", String))
+
+
+@pytest.mark.parametrize(
+    ("key", "expected"),
+    [
+        ("PRIMARY", [(USERS, "id")]),
+        ("value", []),
+        ("users_nicknames.value", [(NICKNAMES, "value")]),
+    ],
+    ids=["identifier", "value of two tables", "value of a named table"],
+)
+def test_a_constraint_of_several_tables_is_found_in_the_table_of_the_record(
+    monkeypatch, key, expected
+):
+    """MariaDB names the constraint without its table, and the entries of a child table get their key from the database."""
+    reflected = Reflected(
+        {"users": [], "users_aliases": ["value"], "users_nicknames": ["value"]}
+    )
+    monkeypatch.setattr(storage_module, "inspect", lambda connection: reflected)
+    error = DriverError(1062, f"Duplicate entry 'x' for key '{key}'")
+
+    assert (
+        _violated_columns(None, error, [USERS, ALIASES, NICKNAMES], USERS) == expected
+    )
 
 
 @pytest.mark.parametrize(
@@ -942,32 +1057,6 @@ def test_a_uuid_identifier_matches_its_own_text(storage, user_type, scim_filter,
     total, _ = search(storage, user_type, filter=scim_filter)
 
     assert total == (1 if found else 0)
-
-
-def test_an_unchanged_unique_value_is_not_checked_again(
-    sync_storage_factory, session, user_type, database_url
-):
-    """Another application stored alice and Alice: Alice remains writable while she keeps her name.
-
-    userName is not caseExact, so ALICE is the name she holds, and not a new one.
-    """
-    if database_url.startswith("mariadb"):
-        pytest.skip("The default collation of MariaDB cannot hold alice and Alice")
-    now = datetime.datetime.now(datetime.UTC)
-    for user_name in ("alice", "Alice", "bob"):
-        session.add(UserRecord(user_name=user_name, created=now, last_modified=now))
-    session.flush()
-    storage = sync_storage_factory()
-    _, found = search(storage, user_type)
-    (alice,) = [user for user in found if user.user_name == "Alice"]
-    alice.display_name = "Alice"
-
-    assert storage.update(user_type, alice).display_name == "Alice"
-    alice.user_name = "ALICE"
-    assert storage.update(user_type, alice).user_name == "ALICE"
-    alice.user_name = "Bob"
-    with pytest.raises(UniquenessException):
-        storage.update(user_type, alice)
 
 
 def test_a_new_resource_with_the_id_of_another_is_checked(storage, user_type):
@@ -1104,9 +1193,10 @@ def test_an_identifier_is_found_by_its_exact_text(
         mapping = users_mapping(
             {"id": UserRecord.user_name, "userName": UserRecord.display_name}
         )
-    storage = sync_storage_factory(
-        mappings={"User": mapping, "Group": groups_mapping()}
-    )
+    with pytest.warns(UniqueConstraintWarning, match="User:userName"):
+        storage = sync_storage_factory(
+            mappings={"User": mapping, "Group": groups_mapping()}
+        )
 
     assert storage.get(user_type, "bjensen").id == "bjensen"
     with pytest.raises(NotFoundException):

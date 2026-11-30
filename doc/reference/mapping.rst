@@ -1,8 +1,8 @@
 Mapping
 =======
 
-The classes describing how SCIM resources are stored in SQLAlchemy models, and the function
-generating them from the resource types.
+The classes describing how SCIM resources are stored in SQLAlchemy models, the function
+generating them from the resource types, and the expression of the unique columns.
 
 .. autoclass:: scim2_sqlalchemy.ResourceMapping
    :members: schemas
@@ -18,3 +18,7 @@ generating them from the resource types.
 .. autoclass:: scim2_sqlalchemy.Link
 
 .. autofunction:: scim2_sqlalchemy.generate_mappings
+
+.. autofunction:: scim2_sqlalchemy.comparison_key
+
+.. autoexception:: scim2_sqlalchemy.UniqueConstraintWarning

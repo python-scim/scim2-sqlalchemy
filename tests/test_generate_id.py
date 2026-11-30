@@ -6,7 +6,7 @@ from scim2_models import EnterpriseUser
 from scim2_models import Group
 from scim2_models import UniquenessException
 from scim2_models import User
-from scim2_server.testing import MAILBOX_TYPES
+from scim2_server.testing import MAILBOX_TYPE
 from scim2_server.testing import Mailbox
 
 from .mailboxes import MAILBOX_MAPPINGS
@@ -15,8 +15,6 @@ from .models import groups_mapping
 from .models import users_mapping
 
 UserModel = User[EnterpriseUser]
-
-MAILBOX_TYPE, _ = MAILBOX_TYPES
 
 BJENSEN = uuid.UUID("2819c223-7f76-453a-919d-413861904646")
 
@@ -99,7 +97,9 @@ def create_two_users_with_the_same_identifier(storage, chooser, user_type):
     chooser.ids = [str(BJENSEN), str(BJENSEN)]
     storage.create(user_type, UserModel(user_name="bjensen"))
 
-    with pytest.raises(UniquenessException):
+    with pytest.raises(
+        UniquenessException, match="^Uniqueness conflict with attribute id$"
+    ):
         storage.create(user_type, UserModel(user_name="babs"))
 
 
@@ -119,14 +119,17 @@ def test_an_asynchronous_storage_refuses_a_taken_identifier(
     create_two_users_with_the_same_identifier(storage, storage.storage, user_type)
 
 
-def test_an_identifier_is_unique_across_resource_types(sync_storage_factory, user_type):
-    """Per RFC 7643 §3.1, a mailbox cannot take the identifier of a user, though they are in different tables."""
+def test_an_identifier_is_not_checked_across_resource_types(
+    sync_storage_factory, user_type
+):
+    """The users and the mailboxes are in different tables, and only the primary key of each table checks the identifiers."""
     storage = sync_storage_factory(MAILBOX_MAPPINGS, mixins=[SyncChosenIds])
     storage.ids = [str(BJENSEN), str(BJENSEN)]
     storage.create(user_type, UserModel(user_name="bjensen"))
 
-    with pytest.raises(UniquenessException):
-        storage.create(MAILBOX_TYPE, Mailbox(display_name="Babs"))
+    mailbox = storage.create(MAILBOX_TYPE, Mailbox(display_name="Babs"))
+
+    assert mailbox.id == str(BJENSEN)
 
 
 def refuse_a_taken_user_name(storage, chooser, user_type):
@@ -136,20 +139,20 @@ def refuse_a_taken_user_name(storage, chooser, user_type):
     with pytest.raises(UniquenessException):
         storage.create(user_type, UserModel(user_name="BJensen"))
 
-    assert chooser.calls == 1
+    assert chooser.calls == 2
 
 
-def test_a_refused_resource_gets_no_identifier(sync_storage_factory, user_type):
-    """The storage checks the unique values first, so a refused user does not call generate_id."""
+def test_a_refused_resource_gets_an_identifier_first(sync_storage_factory, user_type):
+    """The database checks the unique values when the user is written, after generate_id."""
     storage = sync_storage_factory(mixins=[SyncChosenIds])
 
     refuse_a_taken_user_name(storage, storage, user_type)
 
 
-def test_an_asynchronous_storage_chooses_no_identifier_for_a_refused_resource(
+def test_an_asynchronous_storage_chooses_an_identifier_before_the_database_refuses(
     async_storage_factory, user_type
 ):
-    """A refused user does not call another service."""
+    """The other service has created the account by then: create must undo it."""
     storage = async_storage_factory(mixins=[AsyncChosenIds])
 
     refuse_a_taken_user_name(storage, storage.storage, user_type)

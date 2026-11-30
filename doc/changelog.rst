@@ -1,6 +1,27 @@
 Changelog
 =========
 
+[Unreleased]
+------------
+
+Added
+^^^^^
+- :func:`~scim2_sqlalchemy.comparison_key` gives the expression of a unique column for an
+  attribute that ignores the case, such as ``userName``.
+- The storage warns with :exc:`~scim2_sqlalchemy.UniqueConstraintWarning` about a unique attribute
+  that no unique constraint covers.
+- A 409 tells the attribute, but never the value.
+
+Changed
+^^^^^^^
+- The database checks the unique values, so two concurrent writes cannot take the same value.
+  Give each unique attribute a unique constraint. Values and identifiers are no longer checked
+  across resource types.
+- :func:`~scim2_sqlalchemy.generate_mappings` gives a unique constraint to each unique attribute.
+- :meth:`~scim2_sqlalchemy.SqlAlchemyStorage.generate_id` can run for a resource that the
+  database then refuses.
+- scim2-server 0.11.0 or later is required.
+
 [0.5.0] - 2026-11-28
 --------------------
 
